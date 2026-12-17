@@ -39,6 +39,8 @@ type WorkspaceConfig = {
   task: string
   /** When each phase was started, per task directory (`''` for a new task). */
   launched: Record<string, Record<string, number>>
+  /** When a new task whose prompt named no directory first started; a relaunch keeps it. */
+  newTaskAt?: number
   /** The phase this plugin started last, so auto-advance moves on only once it is done. */
   last?: { phase: string; at: number }
   /** When an agent in this workspace last reported done. */
@@ -217,19 +219,22 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   /** The task directory in use: the chosen one, the branch's, the newest, or a new task. A new
-   *  task whose first launch named no directory follows the one the skill has written to since,
-   *  or else the branch's. A relaunch moves the launch time on, and editing a file leaves its
-   *  directory's mtime alone, so a rerun that only rewrote documents still finds its directory. */
+   *  task whose first launch named no directory follows the one the skill has written to since:
+   *  the branch's first, then the newest. */
   function pickTaskDir(ws: Workspace, config: WorkspaceConfig, found: TaskDir[], roots: string[]): string | null {
     if (config.taskDir && found.some((d) => d.dir === config.taskDir)) return config.taskDir
     const branch = shortBranch(ws.branch).replaceAll('/', '-')
     const branchDir = (pool: TaskDir[]) =>
       roots.map((root) => `${root}/${branch}`).find((dir) => pool.some((d) => d.dir === dir))
     if (config.taskDir !== null) return branchDir(found) ?? found[0]?.dir ?? null
-    const started = Math.min(...Object.values(config.launched[''] ?? {}))
+    const started = config.newTaskAt ?? Math.min(...Object.values(config.launched[''] ?? {}))
     if (!Number.isFinite(started)) return null
     const since = found.filter((d) => d.mtime >= started)
-    return branchDir(since) ?? since[0]?.dir ?? branchDir(found) ?? null
+    const picked = branchDir(since) ?? since[0]?.dir
+    if (picked || config.newTaskAt !== undefined) return picked ?? null
+    // Saved before the first launch time was kept: a relaunch moved the launch time on, and
+    // editing a document leaves its directory's mtime alone, so fall back to the branch's.
+    return branchDir(found) ?? null
   }
 
   async function documents(ws: Workspace, taskDir: string | null): Promise<string[]> {
@@ -406,6 +411,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     config.launched = { ...config.launched, [dirKey]: { ...config.launched[dirKey], [next.phase]: at } }
     config.last = { phase: next.phase, at }
     if (promptDir) config.taskDir = promptDir
+    // A new task without a directory: keep its first launch, which later ones would overwrite.
+    const firstLaunch = !promptDir && config.taskDir === null && config.newTaskAt === undefined
+    if (firstLaunch) config.newTaskAt = at
     await saveConfig(ws, config)
 
     const surface = (await orca.settings.get('surface')) === 'terminal' ? 'terminal' : 'chat'
@@ -427,6 +435,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       const undo = await loadConfig(ws)
       delete undo.launched[dirKey]?.[next.phase]
       delete undo.last
+      if (firstLaunch) delete undo.newTaskAt
       await saveConfig(ws, undo)
       await refresh()
       throw failure(`Could not start ${next.title}: ${answer.error?.message ?? 'unknown error'}`)
@@ -523,7 +532,10 @@ export default function activate(orca: OrcaWorkerApi): void {
     const config = await loadConfig(ws)
     if (input.workflowId !== undefined) config.workflowId = input.workflowId
     if (input.autoAdvance) config.autoAdvance = { ...config.autoAdvance, ...input.autoAdvance }
-    if (input.taskDir !== undefined) config.taskDir = input.taskDir
+    if (input.taskDir !== undefined) {
+      config.taskDir = input.taskDir
+      delete config.newTaskAt
+    }
     // A new task starts afresh, not following the directory of an earlier one.
     if (input.taskDir === null) delete config.launched['']
     if (input.task !== undefined) config.task = input.task

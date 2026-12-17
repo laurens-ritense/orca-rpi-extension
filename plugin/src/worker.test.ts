@@ -438,13 +438,15 @@ test('an EGM new task outside a task folder writes no .gitignore', async () => {
   await worker.deactivate()
 })
 
-/** Saved state of a "New task" whose first phase started `ago` ms back without naming a directory. */
-const startedNewTask = (path: string, ago = 60_000) => ({
+/** Saved state of a "New task" whose first phase last started `ago` ms back without naming a
+ *  directory; `firstAgo` keeps when it first started, as this plugin now saves. */
+const startedNewTask = (path: string, ago = 60_000, firstAgo?: number) => ({
   [`workspace:${path}`]: {
     taskDir: null,
     autoAdvance: {},
     task: 'Retry failed jobs',
-    launched: { '': { 'research-questions': Date.now() - ago } }
+    launched: { '': { 'research-questions': Date.now() - ago } },
+    ...(firstAgo === undefined ? {} : { newTaskAt: Date.now() - firstAgo })
   }
 })
 
@@ -474,6 +476,41 @@ test('a new task whose skill has written nothing yet stays new', async () => {
   const worker = await mountWorker(main, { host: host({}, startedNewTask(root)), events: EVENTS })
   const state = await worker.request('runner.state')
   assert.equal(state.taskDir, null)
+  await worker.deactivate()
+})
+
+test('"New task" on a branch whose directory holds an earlier task stays new', async () => {
+  const old = new Date(Date.now() - 3_600_000)
+  await utimes(join(root, '.agents/artifacts/feature-retries'), old, old)
+  const worker = await mountWorker(main, { host: host(), events: EVENTS })
+  await worker.request('runner.configure', { taskDir: null })
+  const { state } = await worker.request('runner.start', { task: 'Retry failed jobs again' })
+  assert.equal(state.taskDir, null)
+  // The old task's quiet research questions do not advance it while the new agent works.
+  later += 60_000
+  await tick()
+  later += 60_000
+  await tick()
+  assert.equal(launches.length, 1)
+  assert.equal((await worker.request('runner.state')).taskDir, null)
+  await worker.deactivate()
+})
+
+test('a relaunch keeps when a new task first started', async () => {
+  const old = new Date(Date.now() - 3_600_000)
+  await utimes(join(root, '.agents/artifacts/feature-retries'), old, old)
+  const worker = await mountWorker(main, { host: host(), events: EVENTS })
+  await worker.request('runner.configure', { taskDir: null })
+  await worker.request('runner.start', { task: 'Retry failed jobs again' })
+  const saved = () => worker.host.data().storage[`workspace:${root}`] as { newTaskAt?: number; launched: Record<string, Record<string, number>> }
+  const first = saved().newTaskAt
+  assert.equal(typeof first, 'number')
+  // Started again before the skill wrote anything.
+  later += 60_000
+  await worker.request('runner.start', {})
+  assert.equal(launches.length, 2)
+  assert.equal(saved().newTaskAt, first)
+  assert.ok(saved().launched['']['research-questions'] > first!)
   await worker.deactivate()
 })
 
@@ -585,7 +622,20 @@ test('a new task started before the fix follows its directory at the task root',
 
 test('a new task relaunched after its directory was written still follows it', async () => {
   // The first phase ran again and only rewrote its document, so the latest launch is newer than
-  // the directory.
+  // the directory; the first launch is older.
+  const member = await taskFolder()
+  const old = new Date(Date.now() - 3_600_000)
+  await utimes(join(root, '.agents/artifacts/feature-retries'), old, old)
+  const storage = startedNewTask(member, 60_000, 7_200_000)
+  const worker = await mountWorker(main, { host: host({}, storage, member), events: EVENTS })
+  const state = await worker.request('runner.state')
+  assert.equal(state.taskDir, '../.agents/artifacts/feature-retries')
+  assert.equal(state.next?.phase, 'research')
+  await worker.deactivate()
+})
+
+test('a relaunched new task saved before the first launch was kept follows the branch', async () => {
+  // Only the latest launch, newer than the directory, as saved before this plugin kept the first.
   const member = await taskFolder()
   const old = new Date(Date.now() - 3_600_000)
   await utimes(join(root, '.agents/artifacts/feature-retries'), old, old)
