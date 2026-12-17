@@ -428,6 +428,52 @@ test('an EGM new task skips a directory name already taken', async () => {
   await worker.deactivate()
 })
 
+test('an EGM new task outside a task folder writes no .gitignore', async () => {
+  await rm(join(root, '.agents'), { recursive: true })
+  const worker = await mountWorker(main, { host: host(), events: EVENTS })
+  await worker.request('runner.configure', { workflowId: 'egm' })
+  await worker.request('runner.start', { task: 'Retry failed jobs' })
+  await access(join(root, '.agents/artifacts/feature-retries'))
+  await assert.rejects(access(join(root, '.agents/.gitignore')))
+  await worker.deactivate()
+})
+
+/** Saved state of a "New task" whose first phase started `ago` ms back without naming a directory. */
+const startedNewTask = (path: string, ago = 60_000) => ({
+  [`workspace:${path}`]: {
+    taskDir: null,
+    autoAdvance: {},
+    task: 'Retry failed jobs',
+    launched: { '': { 'research-questions': Date.now() - ago } }
+  }
+})
+
+test('a new task follows the directory the skill wrote after its first launch', async () => {
+  // Written before the launch, so another task's.
+  await mkdir(join(root, '.agents/artifacts/older'), { recursive: true })
+  const old = new Date(Date.now() - 3_600_000)
+  await utimes(join(root, '.agents/artifacts/older'), old, old)
+  const worker = await mountWorker(main, { host: host({}, startedNewTask(root)), events: EVENTS })
+  let state = await worker.request('runner.state')
+  assert.equal(state.taskDir, '.agents/artifacts/feature-retries')
+  assert.equal(state.next?.phase, 'research')
+
+  // Picking "New task" again starts afresh.
+  state = await worker.request('runner.configure', { taskDir: null })
+  assert.equal(state.taskDir, null)
+  assert.equal(state.next?.phase, 'research-questions')
+  await worker.deactivate()
+})
+
+test('a new task whose skill has written nothing yet stays new', async () => {
+  const old = new Date(Date.now() - 3_600_000)
+  await utimes(join(root, '.agents/artifacts/feature-retries'), old, old)
+  const worker = await mountWorker(main, { host: host({}, startedNewTask(root)), events: EVENTS })
+  const state = await worker.request('runner.state')
+  assert.equal(state.taskDir, null)
+  await worker.deactivate()
+})
+
 test('the first phase needs a task description', async () => {
   await rm(join(root, '.agents/artifacts'), { recursive: true })
   const worker = await mountWorker(main, { host: host(), events: EVENTS })
@@ -518,6 +564,34 @@ test('a task saved at the task root is still followed and opens in the system ap
   await worker.deactivate()
 })
 
+test('a new task started before the fix follows its directory at the task root', async () => {
+  const member = await taskFolder()
+  const worker = await mountWorker(main, { host: host({}, startedNewTask(member), member), events: EVENTS })
+  const state = await worker.request('runner.state')
+  assert.equal(state.taskDir, '../.agents/artifacts/feature-retries')
+  assert.equal(state.next?.phase, 'research')
+  assert.equal(
+    state.next?.prompt,
+    '/rpi research .agents/artifacts/feature-retries; flow: design discussion then outline then implement'
+  )
+  await worker.request('runner.start', {})
+  // No new, empty directory inside the workspace.
+  await assert.rejects(access(join(member, '.agents')))
+  await worker.deactivate()
+})
+
+test("the branch's directory at the task root wins over a newer one in the workspace", async () => {
+  const member = await taskFolder()
+  const old = new Date(Date.now() - 3_600_000)
+  await utimes(join(root, '.agents/artifacts/feature-retries'), old, old)
+  await mkdir(join(member, '.agents/artifacts/other'), { recursive: true })
+  const worker = await mountWorker(main, { host: host({}, {}, member), events: EVENTS })
+  const state = await worker.request('runner.state')
+  assert.equal(state.taskDirs[0], '.agents/artifacts/other')
+  assert.equal(state.taskDir, '../.agents/artifacts/feature-retries')
+  await worker.deactivate()
+})
+
 test('a task-root document the system cannot open reports why', async () => {
   const member = await taskFolder()
   main.system.platform = () => 'linux'
@@ -558,5 +632,9 @@ test('the task root is found from a repository in a task folder', async () => {
   assert.equal(await main.taskRoot(root), root)
   const outside = await mkdtemp(join(tmpdir(), 'rpi-runner-plain-'))
   assert.equal(await main.taskRoot(outside), outside)
+  // Only the repository's own parent counts, not a marker further up.
+  const nested = join(member, 'packages/api')
+  await mkdir(nested, { recursive: true })
+  assert.equal(await main.taskRoot(nested), nested)
   await rm(outside, { recursive: true, force: true })
 })

@@ -26,6 +26,9 @@ function candidatesFor(os: string, home: string): string[] {
 
 type Workspace = { id: string; name: string; path: string; branch: string | null }
 
+/** A task directory relative to the workspace, and when it last changed. */
+type TaskDir = { dir: string; mtime: number }
+
 /** Kept in storage per workspace path. */
 type WorkspaceConfig = {
   workflowId?: string
@@ -114,13 +117,15 @@ const TASK_FOLDER_MARKER = '.orca-task-folder.json'
 
 /**
  * The root of the Orca multi-repo task folder holding `path`, or `path` itself outside one. In a
- * task folder Orca lists one repository as the workspace, but agents start at the task root.
+ * task folder Orca lists one repository as the workspace, but agents start at the task root. Orca
+ * checks each repository out directly below that root, so only `path` and its parent are checked:
+ * a stray marker further up does not turn a plain repository into a task folder.
  */
 export async function taskRoot(path: string): Promise<string> {
-  for (let dir = path; ; dir = dirname(dir)) {
+  for (const dir of [path, dirname(path)]) {
     if (await exists(join(dir, TASK_FOLDER_MARKER))) return dir
-    if (dirname(dir) === dir) return path
   }
+  return path
 }
 
 /** `path` as seen from `from`, with `/` separators; '' when they are the same folder. */
@@ -183,9 +188,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   /** Task directories under every root, newest first, relative to the workspace. In a multi-repo
    *  task folder that includes the task root's (`../.agents/artifacts/…`), where the skill saves
    *  when no prompt names a directory; Orca cannot open those, so new tasks go in the workspace. */
-  async function taskDirs(ws: Workspace): Promise<string[]> {
-    const up = relativePosix(ws.path, await taskRoot(ws.path))
-    const roots = up ? [...ROOTS, ...ROOTS.map((root) => `${up}/${root}`)] : ROOTS
+  async function taskDirs(ws: Workspace, roots: string[]): Promise<TaskDir[]> {
     const found = await Promise.all(
       roots.map(async (root) => {
         try {
@@ -203,19 +206,29 @@ export default function activate(orca: OrcaWorkerApi): void {
         }
       })
     )
-    return found
-      .flat()
-      .sort((a, b) => b.mtime - a.mtime)
-      .map((d) => d.dir)
+    return found.flat().sort((a, b) => b.mtime - a.mtime)
   }
 
-  /** The task directory in use: the chosen one, the branch's, the newest, or a new task. */
-  function pickTaskDir(ws: Workspace, config: WorkspaceConfig, dirs: string[]): string | null {
-    if (config.taskDir === null) return null
-    if (config.taskDir && dirs.includes(config.taskDir)) return config.taskDir
+  /** The roots task directories live under, relative to the workspace: its own first, then in a
+   *  multi-repo task folder the task root's (`../.agents/artifacts`, …). */
+  async function taskRoots(ws: Workspace): Promise<string[]> {
+    const up = relativePosix(ws.path, await taskRoot(ws.path))
+    return up ? [...ROOTS, ...ROOTS.map((root) => `${up}/${root}`)] : ROOTS
+  }
+
+  /** The task directory in use: the chosen one, the branch's, the newest, or a new task. A new
+   *  task whose first launch named no directory follows the one the skill has written to since. */
+  function pickTaskDir(ws: Workspace, config: WorkspaceConfig, found: TaskDir[], roots: string[]): string | null {
+    if (config.taskDir && found.some((d) => d.dir === config.taskDir)) return config.taskDir
+    let pool = found
+    if (config.taskDir === null) {
+      const started = Math.min(...Object.values(config.launched[''] ?? {}))
+      if (!Number.isFinite(started)) return null
+      pool = found.filter((d) => d.mtime >= started)
+    }
     const branch = shortBranch(ws.branch).replaceAll('/', '-')
-    const branchDir = ROOTS.map((root) => `${root}/${branch}`).find((dir) => dirs.includes(dir))
-    return branchDir ?? dirs[0] ?? null
+    const branchDir = roots.map((root) => `${root}/${branch}`).find((dir) => pool.some((d) => d.dir === dir))
+    return branchDir ?? pool[0]?.dir ?? null
   }
 
   async function documents(ws: Workspace, taskDir: string | null): Promise<string[]> {
@@ -233,11 +246,13 @@ export default function activate(orca: OrcaWorkerApi): void {
     return typeof value === 'string' && value ? value : 'claude'
   }
 
-  /** Creates a task directory. A `.agents` folder it creates gets a `.gitignore` of `*`, since
-   *  the RPI authors advise against committing the documents; an existing one is left alone. */
+  /** Creates a task directory. In a multi-repo task folder, a `.agents` folder it creates gets a
+   *  `.gitignore` of `*`, since the RPI authors advise against committing the documents; an
+   *  existing one, and any outside a task folder, is left alone. */
   async function createTaskDir(ws: Workspace, dir: string): Promise<void> {
     const agents = join(ws.path, '.agents')
-    const fresh = dir.startsWith('.agents/') && !(await exists(agents))
+    const fresh =
+      dir.startsWith('.agents/') && (await taskRoot(ws.path)) !== ws.path && !(await exists(agents))
     await mkdir(join(ws.path, dir), { recursive: true })
     if (fresh) await writeFile(join(agents, '.gitignore'), '*\n')
   }
@@ -275,8 +290,10 @@ export default function activate(orca: OrcaWorkerApi): void {
 
     const config = await loadConfig(ws)
     const wf = findWorkflow(config.workflowId, agent)
-    const dirs = await taskDirs(ws)
-    const taskDir = pickTaskDir(ws, config, dirs)
+    const roots = await taskRoots(ws)
+    const found = await taskDirs(ws, roots)
+    const dirs = found.map((d) => d.dir)
+    const taskDir = pickTaskDir(ws, config, found, roots)
     const slug = taskSlug(shortBranch(ws.branch), config.task)
     // Where the agent starts, relative to which the prompt names paths; '' outside a task folder.
     const base = relativePosix(await taskRoot(ws.path), ws.path)
@@ -506,6 +523,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (input.workflowId !== undefined) config.workflowId = input.workflowId
     if (input.autoAdvance) config.autoAdvance = { ...config.autoAdvance, ...input.autoAdvance }
     if (input.taskDir !== undefined) config.taskDir = input.taskDir
+    // A new task starts afresh, not following the directory of an earlier one.
+    if (input.taskDir === null) delete config.launched['']
     if (input.task !== undefined) config.task = input.task
     await saveConfig(ws, config)
     // Turned on after a launch: the phase already running may still advance.
