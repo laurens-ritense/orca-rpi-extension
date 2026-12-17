@@ -217,18 +217,19 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   /** The task directory in use: the chosen one, the branch's, the newest, or a new task. A new
-   *  task whose first launch named no directory follows the one the skill has written to since. */
+   *  task whose first launch named no directory follows the one the skill has written to since,
+   *  or else the branch's. A relaunch moves the launch time on, and editing a file leaves its
+   *  directory's mtime alone, so a rerun that only rewrote documents still finds its directory. */
   function pickTaskDir(ws: Workspace, config: WorkspaceConfig, found: TaskDir[], roots: string[]): string | null {
     if (config.taskDir && found.some((d) => d.dir === config.taskDir)) return config.taskDir
-    let pool = found
-    if (config.taskDir === null) {
-      const started = Math.min(...Object.values(config.launched[''] ?? {}))
-      if (!Number.isFinite(started)) return null
-      pool = found.filter((d) => d.mtime >= started)
-    }
     const branch = shortBranch(ws.branch).replaceAll('/', '-')
-    const branchDir = roots.map((root) => `${root}/${branch}`).find((dir) => pool.some((d) => d.dir === dir))
-    return branchDir ?? pool[0]?.dir ?? null
+    const branchDir = (pool: TaskDir[]) =>
+      roots.map((root) => `${root}/${branch}`).find((dir) => pool.some((d) => d.dir === dir))
+    if (config.taskDir !== null) return branchDir(found) ?? found[0]?.dir ?? null
+    const started = Math.min(...Object.values(config.launched[''] ?? {}))
+    if (!Number.isFinite(started)) return null
+    const since = found.filter((d) => d.mtime >= started)
+    return branchDir(since) ?? since[0]?.dir ?? branchDir(found) ?? null
   }
 
   async function documents(ws: Workspace, taskDir: string | null): Promise<string[]> {

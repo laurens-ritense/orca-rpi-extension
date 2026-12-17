@@ -466,8 +466,11 @@ test('a new task follows the directory the skill wrote after its first launch', 
 })
 
 test('a new task whose skill has written nothing yet stays new', async () => {
+  // Only another task's directory, written before the launch.
+  await rm(join(root, '.agents/artifacts/feature-retries'), { recursive: true })
+  await mkdir(join(root, '.agents/artifacts/older'), { recursive: true })
   const old = new Date(Date.now() - 3_600_000)
-  await utimes(join(root, '.agents/artifacts/feature-retries'), old, old)
+  await utimes(join(root, '.agents/artifacts/older'), old, old)
   const worker = await mountWorker(main, { host: host({}, startedNewTask(root)), events: EVENTS })
   const state = await worker.request('runner.state')
   assert.equal(state.taskDir, null)
@@ -576,6 +579,22 @@ test('a new task started before the fix follows its directory at the task root',
   )
   await worker.request('runner.start', {})
   // No new, empty directory inside the workspace.
+  await assert.rejects(access(join(member, '.agents')))
+  await worker.deactivate()
+})
+
+test('a new task relaunched after its directory was written still follows it', async () => {
+  // The first phase ran again and only rewrote its document, so the latest launch is newer than
+  // the directory.
+  const member = await taskFolder()
+  const old = new Date(Date.now() - 3_600_000)
+  await utimes(join(root, '.agents/artifacts/feature-retries'), old, old)
+  const worker = await mountWorker(main, { host: host({}, startedNewTask(member), member), events: EVENTS })
+  const state = await worker.request('runner.state')
+  assert.equal(state.taskDir, '../.agents/artifacts/feature-retries')
+  assert.equal(state.next?.phase, 'research')
+  await worker.request('runner.start', {})
+  assert.match(promptOf(launches[0]), /^\/rpi research \.agents\/artifacts\/feature-retries;/)
   await assert.rejects(access(join(member, '.agents')))
   await worker.deactivate()
 })
