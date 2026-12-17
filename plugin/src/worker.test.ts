@@ -1,6 +1,6 @@
 // Runs src/worker.ts's activate(orca) over a mock host, against a workspace folder on disk and a
 // stand-in for the `orca` CLI.
-import { mkdir, mkdtemp, rm, utimes, writeFile } from 'node:fs/promises'
+import { access, mkdir, mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { JsonValue } from 'orca'
@@ -52,7 +52,7 @@ afterEach(() => rm(root, { recursive: true, force: true }))
 
 const doc = (name: string) => writeFile(join(root, '.agents/artifacts/feature-retries', name), '# doc\n')
 
-function host(settings: Record<string, string> = {}, storage: Record<string, JsonValue> = {}) {
+function host(settings: Record<string, string> = {}, storage: Record<string, JsonValue> = {}, path = root) {
   return mockHost({
     settings,
     storage,
@@ -60,7 +60,7 @@ function host(settings: Record<string, string> = {}, storage: Record<string, Jso
       'workspace.readContext': { branch: 'feature/retries', displayName: 'Retries', terminals: [] },
       'workspace.list': {
         workspaces: [
-          { id: 'ws-1', kind: 'worktree', name: 'Retries', path: root, branch: 'refs/heads/feature/retries', hostId: 'local' }
+          { id: 'ws-1', kind: 'worktree', name: 'Retries', path, branch: 'refs/heads/feature/retries', hostId: 'local' }
         ],
         truncated: false
       },
@@ -442,4 +442,121 @@ test('the first phase needs a task description', async () => {
     '/rpi research questions; flow: design discussion then outline then implement\n\nRetry failed jobs'
   )
   await worker.deactivate()
+})
+
+/** An Orca multi-repo task folder at `root`, whose `backend` repository Orca lists as the
+ *  workspace; agents start at `root`. Answers the repository's path. */
+async function taskFolder(): Promise<string> {
+  await writeFile(join(root, '.orca-task-folder.json'), '{}')
+  const member = join(root, 'backend')
+  await mkdir(member)
+  return member
+}
+
+test('a new task in a task folder gets a directory inside the workspace', async () => {
+  const member = await taskFolder()
+  await rm(join(root, '.agents'), { recursive: true })
+  const worker = await mountWorker(main, { host: host({}, {}, member), events: EVENTS })
+  let state = await worker.request('runner.state')
+  // The prompt names the directory from the task root, where the agent starts.
+  assert.equal(
+    state.next?.prompt,
+    '/rpi research questions backend/.agents/artifacts/feature-retries; flow: design discussion then outline then implement'
+  )
+
+  const started = await worker.request('runner.start', { task: 'Retry failed jobs' })
+  assert.equal(started.state.taskDir, '.agents/artifacts/feature-retries')
+  assert.deepEqual(launches[0].slice(4, 6), ['--worktree', `path:${member}`])
+  assert.equal(await readFile(join(member, '.agents/.gitignore'), 'utf8'), '*\n')
+
+  await writeFile(join(member, '.agents/artifacts/feature-retries/02-research-questions-retries.md'), '# doc\n')
+  state = await worker.request('runner.state')
+  assert.equal(state.next?.phase, 'research')
+  assert.equal(
+    state.next?.prompt,
+    '/rpi research backend/.agents/artifacts/feature-retries; flow: design discussion then outline then implement'
+  )
+
+  // Inside the workspace, so Orca opens it in a tab.
+  await worker.request('runner.open', { file: '02-research-questions-retries.md' })
+  assert.deepEqual(worker.host.callsOf('editor.open'), [
+    { workspaceId: 'ws-1', path: '.agents/artifacts/feature-retries/02-research-questions-retries.md' }
+  ])
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('an existing .agents folder gets no .gitignore', async () => {
+  const member = await taskFolder()
+  await rm(join(root, '.agents'), { recursive: true })
+  await mkdir(join(member, '.agents/skills'), { recursive: true })
+  const worker = await mountWorker(main, { host: host({}, {}, member), events: EVENTS })
+  await worker.request('runner.start', { task: 'Retry failed jobs' })
+  await access(join(member, '.agents/artifacts/feature-retries'))
+  await assert.rejects(access(join(member, '.agents/.gitignore')))
+  await worker.deactivate()
+})
+
+test('a task saved at the task root is still followed and opens in the system app', async () => {
+  const member = await taskFolder()
+  const worker = await mountWorker(main, { host: host({}, {}, member), events: EVENTS })
+  let state = await worker.request('runner.state')
+  assert.equal(state.taskDir, '../.agents/artifacts/feature-retries')
+  assert.equal(
+    state.next?.prompt,
+    '/rpi research .agents/artifacts/feature-retries; flow: design discussion then outline then implement'
+  )
+  await doc('03-research-retries.md')
+  state = await worker.request('runner.state')
+  assert.equal(state.next?.phase, 'design-discussion')
+
+  // Orca opens only files inside a workspace's own checkout.
+  await worker.request('runner.open', { file: '03-research-retries.md' })
+  assert.deepEqual(worker.host.callsOf('editor.open'), [])
+  assert.deepEqual(files, ['open'])
+  assert.deepEqual(launches, [[join(root, '.agents/artifacts/feature-retries/03-research-retries.md')]])
+  await worker.deactivate()
+})
+
+test('a task-root document the system cannot open reports why', async () => {
+  const member = await taskFolder()
+  main.system.platform = () => 'linux'
+  main.cli.run = async (file) => {
+    files.push(file)
+    throw new Error('no handler for text/markdown')
+  }
+  const worker = await mountWorker(main, { host: host({}, {}, member), events: EVENTS })
+  await assert.rejects(
+    worker.request('runner.open', { file: '02-research-questions-retries.md' }),
+    /Could not open .*02-research-questions-retries\.md: no handler/
+  )
+  assert.deepEqual(files, ['xdg-open'])
+  await worker.deactivate()
+})
+
+test('EGM in a task folder saves its design inside the workspace', async () => {
+  const member = await taskFolder()
+  await rm(join(root, '.agents'), { recursive: true })
+  const storage = { [`workspace:${member}`]: { workflowId: 'egm', autoAdvance: {}, task: '', launched: {} } }
+  const worker = await mountWorker(main, { host: host({}, storage, member), events: EVENTS })
+  await worker.request('runner.start', { task: 'Retry failed jobs' })
+  assert.match(promptOf(launches[0]), /EGM artifact directory: backend\/\.agents\/artifacts\/feature-retries\n/)
+  await writeFile(join(member, '.agents/artifacts/feature-retries/concepts_brief.md'), '# doc\n')
+  let state = await worker.request('runner.state')
+  assert.match(state.next?.prompt ?? '', /Save the final design as backend\/docs\/designs\/feature-retries\.md\./)
+
+  await mkdir(join(member, 'docs/designs'), { recursive: true })
+  await writeFile(join(member, 'docs/designs/feature-retries.md'), '# design\n')
+  state = await worker.request('runner.state')
+  assert.equal(state.next?.phase, 'egm-review')
+  await worker.deactivate()
+})
+
+test('the task root is found from a repository in a task folder', async () => {
+  const member = await taskFolder()
+  assert.equal(await main.taskRoot(member), root)
+  assert.equal(await main.taskRoot(root), root)
+  const outside = await mkdtemp(join(tmpdir(), 'rpi-runner-plain-'))
+  assert.equal(await main.taskRoot(outside), outside)
+  await rm(outside, { recursive: true, force: true })
 })

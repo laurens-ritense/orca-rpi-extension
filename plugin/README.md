@@ -46,6 +46,14 @@ count as done once started. The next phase is the one after the furthest done ph
 workflow, so skipping ahead never sends you back. The task directory defaults to the branch's
 (`feature/x` → `.agents/artifacts/feature-x`, then `.humanlayer/tasks/feature-x`), then the
 newest; "New task" asks for a description and lets the skill pick the directory.
+In an Orca multi-repo task folder (the root holds `.orca-task-folder.json`), Orca lists one
+repository as the workspace while agents start at the task root. Orca opens and comments only on
+files inside a workspace's own checkout, so a new task gets its directory inside that repository,
+named in every prompt from the task root (`/rpi research gzac-weni/.agents/artifacts/<task>`), and
+EGM's design doc goes to `gzac-weni/docs/designs/`. A `.agents` folder the plugin creates gets a
+`.gitignore` of `*`, as the RPI authors advise not committing the documents. Task directories the
+skill already saved at the task root are still followed; their documents open in the system's
+default app.
 
 [EGM](https://github.com/google/elephant-goldfish-model) (Claude Code only, with `egm@egm`
 installed; the picker hides it for Codex) writes fixed file names instead. Its prompts name the
